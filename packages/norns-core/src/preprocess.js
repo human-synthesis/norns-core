@@ -1,9 +1,12 @@
+import { createRequire } from 'node:module';
 import { sveltePreprocess } from 'svelte-preprocess';
 import { compile as compileCivet } from '@danielx/civet';
+import { alignLine, finishMarkup, pugPositions, pugPreludeLines, toMap } from './template.js';
 
 export { transformIfChains, transformSnippets, rewritePugClasses, extractPugClasses };
 
 const SCRIPT_TAG = /<script\b([^>]*)>/i;
+const PUG_TEMPLATE = /<template\b[^>]*\b(?:lang|type)\s*=\s*["']?(?:text\/)?(?:pug|jade)\b/i;
 const TEMPLATE_TAG = /<template\b([^>]*)>/i;
 
 function hasLangAttr(attrs) {
@@ -59,7 +62,27 @@ function escapeRegex(s) {
 
 /** Original file contents, keyed by filename, stashed by nornDefaultLangs. */
 const ORIGINAL_SOURCES = new Map();
-const FALLBACK_PUG_PRELUDE = 52;
+
+/** Content of the template block and the 0-based line it starts on. */
+function templateBody(code) {
+	const m = /<template\b[^>]*>([\s\S]*?)<\/template>/i.exec(code);
+	if (!m) return { body: code, line: 0 };
+	const start = m.index + m[0].indexOf('>') + 1;
+	return { body: m[1], line: code.slice(0, start).split('\n').length - 1 };
+}
+
+/** Source line of every line handed to Pug, keyed by filename. */
+const ORIGINS = new Map();
+
+function rememberOrigins(filename, code, origins) {
+	if (ORIGINS.size > 2000) ORIGINS.clear();
+	const { body, line } = templateBody(code);
+	ORIGINS.set(filename, { body, origins: origins.slice(line) });
+}
+
+function basename(filename) {
+	return filename.split(/[\\/]/).pop();
+}
 
 function rememberSource(filename, content) {
 	if (!filename) return;
@@ -67,18 +90,10 @@ function rememberSource(filename, content) {
 	ORIGINAL_SOURCES.set(filename, content);
 }
 
-/** Parse Pug's numbered code frame out of an error message. */
-function parsePugFrame(message) {
-	const frame = [];
-	let marked = null;
-	for (const line of String(message).split('\n')) {
-		const m = line.match(/^\s*(>)?\s*(\d+)\|(.*)$/);
-		if (!m) continue;
-		const n = Number(m[2]);
-		frame.push({ n, text: m[3].replace(/^ /, ''), marked: !!m[1] });
-		if (m[1]) marked = n;
-	}
-	return { frame, marked };
+/** The line Pug marked in the code frame of its message. */
+function parsePugLine(message) {
+	const m = /^\s*>\s*(\d+)\|/m.exec(String(message));
+	return m ? Number(m[1]) : null;
 }
 
 /** The human-readable core of a Pug error (last non-frame, non-location line). */
@@ -95,69 +110,6 @@ function pugMessageCore(message) {
 		core = line;
 	}
 	return core || 'Pug error';
-}
-
-function extractTemplate(content) {
-	const m = content.match(/<template\b[^>]*>([\s\S]*?)<\/template>/i);
-	return m ? m[1] : content;
-}
-
-/**
- * Reverse the `.n` rewrites for one template line so it can be looked up in
- * the original source: `| {#if x}` came from `+if('x')`, etc.
- */
-function sourceVariants(text) {
-	const t = text.trim();
-	const out = [text, t];
-	let m;
-	if ((m = t.match(/^\|\s*\{#if (.+)\}$/))) out.push(`+if('${m[1]}')`, `+if("${m[1]}")`);
-	else if ((m = t.match(/^\|\s*\{:else if (.+)\}$/)))
-		out.push(`+elseif('${m[1]}')`, `+elseif("${m[1]}")`);
-	else if (/^\|\s*\{:else\}$/.test(t)) out.push('+else');
-	else if ((m = t.match(/^\|\s*\{#snippet (\w+)\((.*)\)\}$/))) {
-		out.push(m[2] ? `+snippet('${m[1]}', ${m[2]})` : `+snippet('${m[1]}')`);
-	}
-	return out;
-}
-
-/**
- * Find the original line for a (possibly rewritten) template line.
- *
- * @returns {{ line: number, exact: boolean }}
- */
-function findOriginalLine(text, origLines, approx) {
-	const trimmed = text.trim();
-	const clamp = (n) => Math.min(Math.max(1, n), Math.max(1, origLines.length));
-	if (!trimmed) return { line: clamp(approx), exact: false };
-
-	const nearest = (idxs) =>
-		idxs.reduce(
-			(best, j) => (Math.abs(j + 1 - approx) < Math.abs(best + 1 - approx) ? j : best),
-			idxs[0]
-		);
-
-	for (const variant of sourceVariants(text)) {
-		const v = variant.trim();
-		if (!v) continue;
-		const hits = [];
-		for (let j = 0; j < origLines.length; j++) {
-			if (origLines[j] === variant || origLines[j].trim() === v) hits.push(j);
-		}
-		if (hits.length === 1) return { line: hits[0] + 1, exact: true };
-		if (hits.length > 1) return { line: nearest(hits) + 1, exact: true };
-	}
-
-	// Class-shorthand rewrites move classes into `(class="...")`; fall back to
-	// the tag/leading-class prefix.
-	const prefix = trimmed.match(/^[\w.#-]+/)?.[0];
-	if (prefix && prefix.length >= 3) {
-		const hits = [];
-		for (let j = 0; j < origLines.length; j++) {
-			if (origLines[j].trim().startsWith(prefix)) hits.push(j);
-		}
-		if (hits.length > 0) return { line: nearest(hits) + 1, exact: false };
-	}
-	return { line: clamp(approx), exact: false };
 }
 
 function frameOf(lines, line, column) {
@@ -181,50 +133,25 @@ function mapPugError(e, content, filename) {
 	if (!e || typeof e.message !== 'string') return e;
 	if (!/Pug error|pug/i.test(e.message) && typeof e.line !== 'number') return e;
 
-	const { frame, marked } = parsePugFrame(e.message);
-	const pugLine = typeof e.line === 'number' ? e.line : marked;
+	const pugLine = typeof e.line === 'number' ? e.line : parsePugLine(e.message);
 	if (!pugLine) return e;
 
-	const tplLines = extractTemplate(content).split('\n');
-
-	// Vote for the prelude offset using every frame line we can find verbatim
-	// in the template we handed to Pug.
-	const votes = new Map();
-	for (const f of frame) {
-		if (!f.text.trim()) continue;
-		for (let j = 0; j < tplLines.length; j++) {
-			if (tplLines[j] === f.text) {
-				const off = f.n - (j + 1);
-				votes.set(off, (votes.get(off) ?? 0) + 1);
-			}
-		}
-	}
-	let offset = FALLBACK_PUG_PRELUDE;
-	let best = 0;
-	for (const [off, n] of votes) {
-		if (n > best) {
-			best = n;
-			offset = off;
-		}
-	}
-
-	const tplLine = pugLine - offset;
-	const text = tplLines[tplLine - 1] ?? '';
-
-	const original = (filename && ORIGINAL_SOURCES.get(filename)) ?? content;
+	// Pug line → line of the markup it was given → line the user wrote.
+	const { body, line: bodyLine } = templateBody(content);
+	const index = pugLine - pugPreludeLines() - 1;
+	const remembered = filename ? ORIGINS.get(filename) : null;
+	const known = remembered?.body === body;
+	const original = (known && ORIGINAL_SOURCES.get(filename)) || content;
 	const origLines = original.split('\n');
-	const tplStart = Math.max(
-		0,
-		origLines.findIndex((l) => /<template\b/i.test(l))
-	);
-	const { line, exact } = findOriginalLine(text, origLines, tplLine + tplStart);
+	const mapped = (known ? (remembered.origins[index] ?? origLines.length) : bodyLine + index) + 1;
+	const line = Math.min(Math.max(1, mapped), origLines.length);
 	const column = typeof e.column === 'number' && e.column > 0 ? e.column : null;
 
 	const core = pugMessageCore(e.message);
 	const name = filename ? filename.split(/[\\/]/).pop() : 'template';
 	const frameText = frameOf(origLines, line, column);
 	const err = new Error(
-		`${name}:${line}:${column ?? 1}: Pug: ${core}${exact ? '' : ' (approximate line)'}\n\n${frameText}`
+		`${name}:${line}:${column ?? 1}: Pug: ${core}\n\n${frameText}`
 	);
 	err.name = 'PugError';
 	err.code = 'norns_pug_error';
@@ -232,7 +159,7 @@ function mapPugError(e, content, filename) {
 	err.column = column;
 	err.filename = filename;
 	err.frame = frameText;
-	err.approximate = !exact;
+	err.approximate = false;
 	err.pugLine = pugLine;
 	err.cause = e;
 	return err;
@@ -290,7 +217,10 @@ function withMappedPugErrors(sp) {
 		markup: sp.markup
 			? async (args) => {
 					try {
-						return await sp.markup(args);
+						const result = await sp.markup(args);
+						if (!PUG_TEMPLATE.test(args.content) || !result) return result;
+						const file = args.filename ? basename(args.filename) : null;
+						return { ...result, ...finishMarkup(args.content, result.code, file) };
 					} catch (e) {
 						throw mapPugError(e, args.content, args.filename);
 					}
@@ -311,7 +241,7 @@ function stripQuotes(s) {
 
 function detectIndentDiff(lines, fromIdx, parentIndent) {
 	for (let j = fromIdx; j < lines.length; j++) {
-		const line = lines[j];
+		const line = lines[j].t;
 		if (line.trim() === '') continue;
 		const m = line.match(/^(\s*)/);
 		if (m && m[1].length > parentIndent.length) {
@@ -605,12 +535,35 @@ function mergeClassIntoAttrs(attrsStr, classesToAdd) {
  *   | {/if}
  */
 function transformIfChains(content) {
-	const lines = content.split('\n');
+	return joinLines(ifChains(toLines(content)));
+}
+
+/**
+ * A line on its way through the rewrites, with the 0-based line it came from.
+ *
+ * @typedef {{ t: string, n: number }} Line
+ */
+
+/** @returns {Line[]} */
+function toLines(content) {
+	return content.split('\n').map((t, n) => ({ t, n }));
+}
+
+/** @param {Line[]} lines */
+function joinLines(lines) {
+	return lines.map((l) => l.t).join('\n');
+}
+
+/**
+ * @param {Line[]} lines
+ * @returns {Line[]}
+ */
+function ifChains(lines) {
 	const out = [];
 	let i = 0;
 
 	while (i < lines.length) {
-		const m = lines[i].match(IF_RE);
+		const m = lines[i].t.match(IF_RE);
 		if (!m) {
 			out.push(lines[i]);
 			i++;
@@ -625,17 +578,19 @@ function transformIfChains(content) {
 
 		// Collect each branch's header + body, then recurse on the body so
 		// nested `+if`/`+else` chains resolve. Mirrors `transformSnippets`.
-		/** @type {{ header: string; body: string[] }[]} */
-		const branches = [{ header: `${chainIndent}| {#if ${ifExpr}}`, body: [] }];
+		/** @type {{ header: Line; body: Line[] }[]} */
+		const branches = [
+			{ header: { t: `${chainIndent}| {#if ${ifExpr}}`, n: lines[i].n }, body: [] }
+		];
 		i++;
 
 		while (i < lines.length) {
-			const cur = lines[i];
+			const { t: cur, n } = lines[i];
 
 			const eIfM = cur.match(elseIfRe);
 			if (eIfM) {
 				branches.push({
-					header: `${chainIndent}| {:else if ${stripQuotes(eIfM[1])}}`,
+					header: { t: `${chainIndent}| {:else if ${stripQuotes(eIfM[1])}}`, n },
 					body: []
 				});
 				i++;
@@ -643,13 +598,13 @@ function transformIfChains(content) {
 			}
 			const eM = cur.match(elseRe);
 			if (eM) {
-				branches.push({ header: `${chainIndent}| {:else}`, body: [] });
+				branches.push({ header: { t: `${chainIndent}| {:else}`, n }, body: [] });
 				i++;
 				continue;
 			}
 
 			if (cur.trim() === '') {
-				branches[branches.length - 1].body.push(cur);
+				branches[branches.length - 1].body.push({ t: cur, n });
 				i++;
 				continue;
 			}
@@ -658,7 +613,7 @@ function transformIfChains(content) {
 			if (lineIndent.length > chainIndent.length) {
 				// Body line — de-indent by one level so it sits at the chain's level.
 				const deindented = cur.startsWith(indentDiff) ? cur.slice(indentDiff.length) : cur;
-				branches[branches.length - 1].body.push(deindented);
+				branches[branches.length - 1].body.push({ t: deindented, n });
 				i++;
 				continue;
 			}
@@ -668,12 +623,12 @@ function transformIfChains(content) {
 
 		for (const b of branches) {
 			out.push(b.header);
-			if (b.body.length > 0) out.push(transformIfChains(b.body.join('\n')));
+			if (b.body.length > 0) out.push(...ifChains(b.body));
 		}
-		out.push(`${chainIndent}| {/if}`);
+		out.push({ t: `${chainIndent}| {/if}`, n: lines[i - 1].n });
 	}
 
-	return out.join('\n');
+	return out;
 }
 
 /**
@@ -698,12 +653,19 @@ function transformIfChains(content) {
  *   | {/snippet}
  */
 function transformSnippets(content) {
-	const lines = content.split('\n');
+	return joinLines(snippets(toLines(content)));
+}
+
+/**
+ * @param {Line[]} lines
+ * @returns {Line[]}
+ */
+function snippets(lines) {
 	const out = [];
 	let i = 0;
 
 	while (i < lines.length) {
-		const m = lines[i].match(SNIPPET_RE);
+		const m = lines[i].t.match(SNIPPET_RE);
 		if (!m) {
 			out.push(lines[i]);
 			i++;
@@ -715,25 +677,25 @@ function transformSnippets(content) {
 		const args = m[3] ? m[3].trim() : '';
 		const indentDiff = detectIndentDiff(lines, i + 1, indent);
 
-		out.push(`${indent}| {#snippet ${name}(${args})}`);
+		out.push({ t: `${indent}| {#snippet ${name}(${args})}`, n: lines[i].n });
 		i++;
 
 		// Collect body lines (more indented than the +snippet header) and
 		// process them recursively so nested +snippet blocks resolve.
-		/** @type {string[]} */
+		/** @type {Line[]} */
 		const body = [];
 		while (i < lines.length) {
-			const cur = lines[i];
+			const { t: cur, n } = lines[i];
 
 			if (cur.trim() === '') {
-				body.push(cur);
+				body.push({ t: cur, n });
 				i++;
 				continue;
 			}
 
 			const lineIndent = cur.match(/^(\s*)/)[1];
 			if (lineIndent.length > indent.length) {
-				body.push(cur.startsWith(indentDiff) ? cur.slice(indentDiff.length) : cur);
+				body.push({ t: cur.startsWith(indentDiff) ? cur.slice(indentDiff.length) : cur, n });
 				i++;
 				continue;
 			}
@@ -741,11 +703,11 @@ function transformSnippets(content) {
 			break;
 		}
 
-		if (body.length > 0) out.push(transformSnippets(body.join('\n')));
-		out.push(`${indent}| {/snippet}`);
+		if (body.length > 0) out.push(...snippets(body));
+		out.push({ t: `${indent}| {/snippet}`, n: lines[i - 1].n });
 	}
 
-	return out.join('\n');
+	return out;
 }
 
 function nornDefaultLangs() {
@@ -755,10 +717,9 @@ function nornDefaultLangs() {
 			if (!filename || !filename.endsWith('.n')) return null;
 			rememberSource(filename, content);
 
-			let out = autoCloseTrailingBlock(content);
-			out = transformIfChains(out);
-			out = transformSnippets(out);
-			out = rewritePugClasses(out);
+			const lines = snippets(ifChains(toLines(autoCloseTrailingBlock(content))));
+			let out = rewritePugClasses(joinLines(lines));
+			let origins = lines.map((l) => l.n);
 
 			// If no <template> exists, scan for script/style blocks and wrap the rest.
 			if (!TEMPLATE_TAG.test(out)) {
@@ -770,18 +731,43 @@ function nornDefaultLangs() {
 				}
 				let outside = '';
 				let pos = 0;
+				/** Source line of every line in `outside`. */
+				let outsideLines = [-1];
+				const lineAt = (index) => out.slice(0, index).split('\n').length - 1;
+				const take = (from, to) => {
+					const piece = out.slice(from, to);
+					const first = lineAt(from);
+					piece.split('\n').forEach((t, k) => {
+						if (k) outsideLines.push(origins[first + k]);
+						else if (t.trim() || outsideLines[outsideLines.length - 1] < 0)
+							outsideLines[outsideLines.length - 1] = origins[first];
+					});
+					outside += piece;
+				};
 				for (const b of blocks) {
-					outside += out.slice(pos, b.start);
+					take(pos, b.start);
 					pos = b.end;
 				}
-				outside += out.slice(pos);
+				take(pos, out.length);
 
 				if (outside.trim()) {
-					let result = `<template lang="pug">\n${outside.trim()}\n</template>\n`;
+					const skipped = outside.length - outside.trimStart().length;
+					const first = outside.slice(0, skipped).split('\n').length - 1;
+					const body = outside.trim();
+					let result = `<template lang="pug">\n${body}\n</template>\n`;
+					const next = [
+						outsideLines[first],
+						...outsideLines.slice(first, first + body.split('\n').length)
+					];
+					next.push(next[next.length - 1], next[next.length - 1]);
 					for (const b of blocks) {
-						result += '\n' + out.slice(b.start, b.end);
+						const text = out.slice(b.start, b.end);
+						result += '\n' + text;
+						const from = lineAt(b.start);
+						text.split('\n').forEach((_, k) => next.push(origins[from + k]));
 					}
 					out = result;
+					origins = next;
 				}
 			}
 
@@ -795,7 +781,13 @@ function nornDefaultLangs() {
 				hasLangAttr(attrs) ? full : `<template lang="pug"${attrs}>`
 			);
 
-			return { code: out };
+			rememberOrigins(filename, out, origins);
+			const source = content.split('\n');
+			const mappings = out.split('\n').map((text, k) => {
+				const n = Math.min(origins[k] ?? source.length - 1, source.length - 1);
+				return alignLine(text, source[n] ?? '', n);
+			});
+			return { code: out, map: toMap(mappings, basename(filename)) };
 		}
 	};
 }
@@ -832,13 +824,35 @@ function nornsCivetScript() {
 			// a `./transformers/civet` module — at this point the script body is
 			// already plain JS, no further script-level transform needed.
 			const { lang: _drop, ...nextAttrs } = attributes;
+			// Svelte only shifts a script's map to its place in the file when
+			// `sources` holds the basename; Civet writes the full path.
+			const name = filename ? basename(filename) : 'unknown';
+			const map = result.sourceMap?.json?.(name);
 			return {
 				code: result.code,
-				map: result.sourceMap?.json?.(filename ?? 'unknown') ?? null,
+				map: map ? { ...map, sources: [name] } : null,
 				attributes: nextAttrs
 			};
 		}
 	};
+}
+
+/** Major version of the TypeScript that svelte-preprocess will load, or 0. */
+function typescriptMajor() {
+	try {
+		const own = createRequire(import.meta.url);
+		const theirs = createRequire(own.resolve('svelte-preprocess'));
+		return Number.parseInt(theirs('typescript/package.json').version, 10);
+	} catch {
+		return 0;
+	}
+}
+
+/** Add the position markers to the user's Pug options (not to a custom function). */
+function withPositions(pug) {
+	if (pug === false || typeof pug === 'function') return pug;
+	const own = pug && typeof pug === 'object' ? pug : {};
+	return { ...own, plugins: [pugPositions(), ...(own.plugins ?? [])] };
 }
 
 /**
@@ -860,12 +874,12 @@ export function nornsPreprocess(options = {}) {
 		nornsCivetScript(),
 		withMappedPugErrors(
 			sveltePreprocess({
-				pug: {},
 				typescript: {
 					compilerOptions: {
 						// Silence TS 6.x's deprecation warning for older moduleResolution
-						// values (node10) that some toolchains still default to.
-						ignoreDeprecations: '6.0',
+						// values (node10) that some toolchains still default to. TS 5
+						// rejects the value as an error.
+						...(typescriptMajor() >= 6 ? { ignoreDeprecations: '6.0' } : {}),
 						// Preserve value imports (Svelte component imports look "unused"
 						// to the TS transpiler since their usage lives in the template,
 						// but they MUST be emitted). verbatimModuleSyntax keeps any
@@ -874,7 +888,8 @@ export function nornsPreprocess(options = {}) {
 						isolatedModules: true
 					}
 				},
-				...options
+				...options,
+				pug: withPositions(options.pug)
 			})
 		)
 	];

@@ -128,12 +128,12 @@ describe('vetted .n constructs preprocess and compile', () => {
 
 	test('plain tag + simple class shorthand', async () => {
 		const code = await preprocessNorn('section.norns-page\n\tp hello\n');
-		expect(code).toContain('<section class="norns-page"');
+		expect(code).toMatch(/<section\s+class="norns-page"/);
 	});
 
 	test('component tag with != svelte-expression attributes', async () => {
 		const code = await preprocessNorn(PAGE);
-		expect(code).toContain('data="{data.board}"');
+		expect(code).toContain('data={data.board}');
 		expect(code).toContain('onMove="?/submit"');
 	});
 

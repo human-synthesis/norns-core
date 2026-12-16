@@ -13,6 +13,13 @@
  */
 export function nornsPreprocess(options?: import("svelte-preprocess").AutoPreprocessOptions): any[];
 /**
+ * A line on its way through the rewrites, with the 0-based line it came from.
+ */
+export type Line = {
+    t: string;
+    n: number;
+};
+/**
  * Rewrite Pug `+if('expr') / +elseif('expr') / +else` chains to raw Svelte
  * block syntax emitted via Pug `|` text. Bypasses svelte-preprocess's `+if`
  * mixin (which doesn't support chaining).
@@ -34,7 +41,7 @@ export function nornsPreprocess(options?: import("svelte-preprocess").AutoPrepro
  *   div three
  *   | {/if}
  */
-export function transformIfChains(content: any): any;
+export function transformIfChains(content: any): string;
 /**
  * Rewrite Pug `+snippet('name', args…)` blocks to Svelte 5 `{#snippet name(args)}`
  * via Pug `|` text emit. Recurses into the body so nested snippets work
@@ -56,7 +63,7 @@ export function transformIfChains(content: any): any;
  *   .row Hello {user.name} {idx}
  *   | {/snippet}
  */
-export function transformSnippets(content: any): any;
+export function transformSnippets(content: any): string;
 /**
  * Rewrite Pug element lines whose class shorthand contains characters Pug's
  * lexer rejects (`:`, `/`) or that Pug already mis-parses (fractional `.\d+`
