@@ -1,4 +1,33 @@
 /**
+ * Compile `<script lang="civet">` blocks to JavaScript via Civet.
+ *
+ * Runs before svelte-preprocess so that downstream stages see plain JS.
+ * Civet emits source maps; we forward them so devtools can resolve back to
+ * the original `.civet` source.
+ *
+ * Civet's emit characteristics (verified May 2026, civet@0.11):
+ *   - `count .= $state 0`           → `let count = $state(0)`
+ *   - `count := $state 0`           → `const count = $state(0)`
+ *   - `{ a, b = 0 } := $props()`    → `const { a, b = 0 } = $props()`
+ *   - imports stay where written; if user writes them at top, output is fine
+ *
+ * @param {{ types?: boolean }} [options] `types` keeps the TypeScript, for the type check
+ */
+export function nornsCivetScript({ types }?: {
+    types?: boolean;
+}): {
+    name: string;
+    script({ content, attributes, filename }: {
+        content: any;
+        attributes: any;
+        filename: any;
+    }): Promise<{
+        attributes: any;
+        code: string;
+        map: any;
+    }>;
+};
+/**
  * Norns preprocessor stack.
  *
  * - `.norn` files default `<script>` to Civet and `<template>` to Pug (and

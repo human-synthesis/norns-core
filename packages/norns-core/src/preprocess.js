@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { sveltePreprocess } from 'svelte-preprocess';
-import { compile as compileCivet } from '@danielx/civet';
+import { compileCivet } from './cache.js';
 import { alignLine, finishMarkup, pugPositions, pugPreludeLines, toMap } from './template.js';
 
 export { transformIfChains, transformSnippets, rewritePugClasses, extractPugClasses };
@@ -804,19 +804,17 @@ function nornDefaultLangs() {
  *   - `count := $state 0`           → `const count = $state(0)`
  *   - `{ a, b = 0 } := $props()`    → `const { a, b = 0 } = $props()`
  *   - imports stay where written; if user writes them at top, output is fine
+ *
+ * @param {{ types?: boolean }} [options] `types` keeps the TypeScript, for the type check
  */
-function nornsCivetScript() {
+export function nornsCivetScript({ types = false } = {}) {
 	return {
 		name: 'norns-civet-script',
 		async script({ content, attributes, filename }) {
 			if (attributes.lang !== 'civet' && attributes.lang !== 'cv') return null;
 			let result;
 			try {
-				result = await compileCivet(content, {
-					js: true,
-					sourceMap: true,
-					filename: filename ?? 'unknown'
-				});
+				result = await compileCivet(content, { js: !types, filename });
 			} catch (e) {
 				throw mapCivetScriptError(e, content, filename);
 			}
@@ -824,14 +822,11 @@ function nornsCivetScript() {
 			// a `./transformers/civet` module — at this point the script body is
 			// already plain JS, no further script-level transform needed.
 			const { lang: _drop, ...nextAttrs } = attributes;
-			// Svelte only shifts a script's map to its place in the file when
-			// `sources` holds the basename; Civet writes the full path.
-			const name = filename ? basename(filename) : 'unknown';
-			const map = result.sourceMap?.json?.(name);
 			return {
-				code: result.code,
-				map: map ? { ...map, sources: [name] } : null,
-				attributes: nextAttrs
+				// Svelte only shifts a script's map to its place in the file when
+				// `sources` holds the basename, as the cache writes it.
+				...result,
+				attributes: types ? { ...nextAttrs, lang: 'ts' } : nextAttrs
 			};
 		}
 	};
